@@ -12,6 +12,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -29,6 +30,9 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -70,12 +74,15 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.nino_home.BotService
 import com.example.nino_home.BotStatus
+import com.example.nino_home.GestureUiState
+import com.example.nino_home.GestureViewModel
 import com.example.nino_home.MediaItem
 import com.example.nino_home.MusicStreamViewModel
 import com.example.nino_home.R
 import com.example.nino_home.RecordPlayViewModel
 import com.example.nino_home.ServoAction
 import com.example.nino_home.ServoActionRepository
+import com.example.nino_home.WALK_FRONT_ACTION
 import com.example.nino_home.formatDurationSeconds
 import com.example.nino_home.formatPlaybackClock
 import kotlin.math.roundToInt
@@ -99,6 +106,8 @@ fun NowPlayingScreen(
     val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
     val actionRepository = remember { ServoActionRepository(context) }
+    val gestureViewModel: GestureViewModel = viewModel()
+    val gestureUi by gestureViewModel.uiState.collectAsState()
     val recordPlayViewModel: RecordPlayViewModel = viewModel()
     val recordPlayUi by recordPlayViewModel.uiState.collectAsState()
     val musicUi by musicViewModel.uiState.collectAsState()
@@ -160,9 +169,18 @@ fun NowPlayingScreen(
         musicViewModel.bindBot(selectedBot)
     }
 
-    LaunchedEffect(selectedTab) {
+    LaunchedEffect(selectedTab, selectedBot?.host) {
         if (selectedTab == PlayerTab.Actions) {
             recordPlayViewModel.refreshActions()
+            gestureViewModel.loadActions(selectedBot?.host)
+        }
+    }
+
+    DisposableEffect(selectedTab) {
+        onDispose {
+            if (selectedTab == PlayerTab.Actions) {
+                gestureViewModel.release()
+            }
         }
     }
 
@@ -259,9 +277,15 @@ fun NowPlayingScreen(
                     },
                     modifier = Modifier.weight(1f),
                 )
-                PlayerTab.Actions -> SavedActionsPanel(
-                    actions = recordPlayUi.actions.ifEmpty { actionRepository.loadActions() },
-                    onActionTap = { action ->
+                PlayerTab.Actions -> RobotActionsPanel(
+                    host = selectedBot?.host,
+                    gestureUi = gestureUi,
+                    onRefreshGestures = { gestureViewModel.loadActions(selectedBot?.host) },
+                    onPlayGesture = { name -> gestureViewModel.play(selectedBot?.host, name) },
+                    onStopGesture = { gestureViewModel.stop(selectedBot?.host) },
+                    onBattery = { gestureViewModel.refreshBattery(selectedBot?.host) },
+                    savedActions = recordPlayUi.actions.ifEmpty { actionRepository.loadActions() },
+                    onSavedActionTap = { action ->
                         val media = musicUi.mediaItems.firstOrNull { it.id == action.audioId }
                         if (media != null) {
                             musicViewModel.playMedia(media)
@@ -616,9 +640,15 @@ private fun PlayerMainPanel(
 }
 
 @Composable
-private fun SavedActionsPanel(
-    actions: List<ServoAction>,
-    onActionTap: (ServoAction) -> Unit,
+private fun RobotActionsPanel(
+    host: String?,
+    gestureUi: GestureUiState,
+    onRefreshGestures: () -> Unit,
+    onPlayGesture: (String) -> Unit,
+    onStopGesture: () -> Unit,
+    onBattery: () -> Unit,
+    savedActions: List<ServoAction>,
+    onSavedActionTap: (ServoAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -636,26 +666,162 @@ private fun SavedActionsPanel(
             color = colors.onBackground,
         )
         Text(
-            text = "Saved motor actions from Record and Play",
+            text = if (host.isNullOrBlank()) {
+                "Connect a robot on this Wi-Fi to load gestures."
+            } else {
+                "Gestures from the robot"
+            },
             style = MaterialTheme.typography.bodySmall,
             color = colors.onBackground.copy(alpha = 0.6f),
         )
         Spacer(modifier = Modifier.height(16.dp))
-        HorizontalDivider(color = colors.outline.copy(alpha = 0.2f))
 
-        if (actions.isEmpty()) {
-            Spacer(modifier = Modifier.height(24.dp))
+        Button(
+            onClick = onBattery,
+            enabled = !gestureUi.batteryLoading,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = colors.primary,
+                contentColor = colors.onPrimary,
+            ),
+            contentPadding = PaddingValues(vertical = 14.dp),
+        ) {
+            if (gestureUi.batteryLoading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    color = colors.onPrimary,
+                    strokeWidth = 2.dp,
+                )
+            } else {
+                Text(text = "Battery", style = MaterialTheme.typography.titleMedium)
+            }
+        }
+        gestureUi.batteryLabel?.let { label ->
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.onBackground,
+            )
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+        if (gestureUi.loadingActions) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    color = colors.primary,
+                    strokeWidth = 2.dp,
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = "Loading gestures…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.onBackground,
+                )
+            }
+        }
+        gestureUi.statusMessage?.let { message ->
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.onBackground,
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+        gestureUi.error?.let { message ->
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.primary,
+                modifier = Modifier.clickable(onClick = onRefreshGestures),
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+
+        if (!gestureUi.loadingActions && gestureUi.actions.isEmpty() && gestureUi.error == null) {
+            Text(
+                text = "No gestures reported.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.onBackground.copy(alpha = 0.65f),
+            )
+        }
+
+        gestureUi.actions.forEach { name ->
+            val selected = gestureUi.playing == name
+            Button(
+                onClick = {
+                    if (selected && name == WALK_FRONT_ACTION) {
+                        onStopGesture()
+                    } else {
+                        onPlayGesture(name)
+                    }
+                },
+                enabled = !gestureUi.busy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (selected) colors.primary else Color(0xFFF2F2F2),
+                    contentColor = if (selected) colors.onPrimary else colors.onBackground,
+                ),
+            ) {
+                Text(
+                    text = name,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
+        if (gestureUi.playing != null) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Button(
+                onClick = onStopGesture,
+                enabled = !gestureUi.busy,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color.Black,
+                    contentColor = Color.White,
+                ),
+            ) {
+                Text("Stop")
+            }
+        }
+
+        Spacer(modifier = Modifier.height(20.dp))
+        HorizontalDivider(color = colors.outline.copy(alpha = 0.2f))
+        Spacer(modifier = Modifier.height(16.dp))
+        Text(
+            text = "Saved on this phone",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = colors.onBackground,
+        )
+        Text(
+            text = "Record and Play motions",
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.onBackground.copy(alpha = 0.6f),
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        if (savedActions.isEmpty()) {
             Text(
                 text = "No saved actions yet.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.onBackground.copy(alpha = 0.65f),
             )
         } else {
-            actions.forEach { action ->
+            savedActions.forEach { action ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { onActionTap(action) }
+                        .clickable { onSavedActionTap(action) }
                         .padding(vertical = 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
