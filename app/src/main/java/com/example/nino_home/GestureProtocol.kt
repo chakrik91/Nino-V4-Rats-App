@@ -1,14 +1,17 @@
 package com.example.nino_home
 
+import org.json.JSONArray
 import org.json.JSONObject
 
-/** Firmware 0.8.68 serves gestures and battery on the robot's port 80. */
+/** Gestures and battery are on the robot's port 80. Firmware 0.8.36 pairs an action with a phone clip under "audio". */
 const val ROBOT_HTTP_PORT = 80
 
 const val WALK_FRONT_ACTION = "walk front"
 
 data class GestureActionReply(
     val ok: Boolean,
+    val name: String? = null,
+    val audio: String? = null,
     val error: String? = null,
     val detail: String? = null,
 )
@@ -16,6 +19,8 @@ data class GestureActionReply(
 data class GestureCatalog(
     val ok: Boolean,
     val actions: List<String> = emptyList(),
+    /** Action name → clip tag. Tag `happy_dance` is the asset `happy_dance.wav`. */
+    val audioByAction: Map<String, String> = emptyMap(),
     val error: String? = null,
 )
 
@@ -48,16 +53,44 @@ data class BatteryStatus(
 fun parseGestureCatalog(body: String): GestureCatalog {
     val json = JSONObject(body)
     val ok = json.optBoolean("ok", false)
+    val audio = linkedMapOf<String, String>()
     val names = buildList {
         val array = json.optJSONArray("actions") ?: return@buildList
         for (i in 0 until array.length()) {
-            val name = array.optString(i).trim()
-            if (name.isNotEmpty()) add(name)
+            val item = array.opt(i)
+            if (item is JSONObject) {
+                val name = item.optString("name").trim()
+                if (name.isEmpty()) continue
+                add(name)
+                val tag = item.optString("audio").trim()
+                if (tag.isNotEmpty()) audio[name] = tag
+            } else {
+                val name = array.optString(i).trim()
+                if (name.isNotEmpty()) add(name)
+            }
+        }
+    }
+    when (val listed = json.opt("audio")) {
+        is JSONObject -> {
+            val keys = listed.keys()
+            while (keys.hasNext()) {
+                val name = keys.next().trim()
+                val tag = listed.optString(name).trim()
+                if (name.isNotEmpty() && tag.isNotEmpty()) audio[name] = tag
+            }
+        }
+        is JSONArray -> {
+            for (i in 0 until listed.length()) {
+                val tag = listed.optString(i).trim()
+                val name = names.getOrNull(i) ?: continue
+                if (tag.isNotEmpty()) audio.putIfAbsent(name, tag)
+            }
         }
     }
     return GestureCatalog(
         ok = ok,
         actions = names,
+        audioByAction = audio,
         error = json.optString("error").ifBlank { null },
     )
 }
@@ -66,9 +99,18 @@ fun parseGestureActionReply(body: String): GestureActionReply {
     val json = JSONObject(body)
     return GestureActionReply(
         ok = json.optBoolean("ok", false),
+        name = json.optString("name").ifBlank { null },
+        audio = json.optString("audio").ifBlank { null },
         error = json.optString("error").ifBlank { null },
         detail = json.optString("detail").ifBlank { null },
     )
+}
+
+/** `happy_dance` and `happy_dance.wav` both resolve to the asset file `happy_dance.wav`. */
+fun gestureWavAssetName(tag: String): String? {
+    val cleaned = tag.trim().removeSuffix(".wav").trim()
+    if (cleaned.isEmpty() || !cleaned.matches(Regex("[A-Za-z0-9_\\- ]+"))) return null
+    return "$cleaned.wav"
 }
 
 fun parseBatteryStatus(body: String): BatteryStatus {

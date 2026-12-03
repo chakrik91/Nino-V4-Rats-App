@@ -53,10 +53,11 @@ object PlayWavFeed {
         pcm: ByteArray,
         startPcmOffset: Int = 0,
         onPlayhead: (pcmOffset: Int) -> Unit = {},
+        onChunkQueued: (count: Int) -> Unit = {},
     ): Boolean {
         nextSliceStart = startPcmOffset.coerceIn(0, pcm.size) and 1.inv()
         feedingPaused.set(false)
-        return feed(bot, onPlayhead) { first ->
+        return feed(bot, onPlayhead, onChunkQueued) { first ->
             val offset = nextSliceStart
             if (offset >= pcm.size) return@feed null
             val want = if (first) WavPcm.FIRST_CHUNK_PCM_BYTES else WavPcm.CHUNK_PCM_BYTES
@@ -71,12 +72,13 @@ object PlayWavFeed {
         decoder: StreamingPcmDecoder,
         startPcmOffset: Int = 0,
         onPlayhead: (pcmOffset: Int) -> Unit = {},
+        onChunkQueued: (count: Int) -> Unit = {},
     ): Boolean {
         val start = startPcmOffset.coerceAtLeast(0) and 1.inv()
         nextSliceStart = start
         feedingPaused.set(false)
         if (start > 0) decoder.seekToPcmByte(start)
-        return feed(bot, onPlayhead) { first ->
+        return feed(bot, onPlayhead, onChunkQueued) { first ->
             val want = if (first) WavPcm.FIRST_CHUNK_PCM_BYTES else WavPcm.CHUNK_PCM_BYTES
             val chunk = decoder.read(want)
             if (chunk.isEmpty()) null else chunk
@@ -86,6 +88,7 @@ object PlayWavFeed {
     private suspend fun feed(
         bot: BotService,
         onPlayhead: (pcmOffset: Int) -> Unit,
+        onChunkQueued: (count: Int) -> Unit,
         nextPcm: suspend (first: Boolean) -> ByteArray?,
     ): Boolean {
         val id = session.incrementAndGet()
@@ -146,6 +149,7 @@ object PlayWavFeed {
             lastPostAt = now
             lastChunkMs = chunkMs
             clipsSent++
+            onChunkQueued(clipsSent)
             updatePlayhead(pcmAtOrigin, timelineOrigin, now, nextSliceStart, onPlayhead)
 
             // Clip #2 goes immediately (1 playing + 1 queued).

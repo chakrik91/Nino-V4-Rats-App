@@ -31,4 +31,44 @@ class GestureProtocolTest {
         val status = BatteryStatus(ok = true, present = false, batteryMv = 0, percent = 0)
         assertEquals("No pack connected", status.levelLabel)
     }
+
+    @Test
+    fun catalogPairsAudioTagWithActionName() {
+        val catalog = parseGestureCatalog(
+            """
+            {"ok":true,"actions":["look around","happy dance trail"],"audio":{"happy dance trail":"happy_dance"}}
+            """.trimIndent(),
+        )
+        assertEquals(listOf("look around", "happy dance trail"), catalog.actions)
+        assertEquals("happy_dance", catalog.audioByAction["happy dance trail"])
+        assertEquals(null, catalog.audioByAction["look around"])
+    }
+
+    @Test
+    fun catalogAcceptsAudioOnEachAction() {
+        val catalog = parseGestureCatalog(
+            """
+            {"ok":true,"actions":[{"name":"happy dance trail","audio":"happy_dance"},{"name":"clap"}]}
+            """.trimIndent(),
+        )
+        assertEquals(listOf("happy dance trail", "clap"), catalog.actions)
+        assertEquals(mapOf("happy dance trail" to "happy_dance"), catalog.audioByAction)
+    }
+
+    @Test
+    fun playReplyCarriesTheAudioTag() {
+        val reply = parseGestureActionReply(
+            """{"ok":true,"name":"happy dance trail","audio":"happy_dance"}""",
+        )
+        assertEquals(true, reply.ok)
+        assertEquals("happy dance trail", reply.name)
+        assertEquals("happy_dance", reply.audio)
+    }
+
+    @Test
+    fun audioTagMapsToWavAsset() {
+        assertEquals("happy_dance.wav", gestureWavAssetName("happy_dance"))
+        assertEquals("happy_dance.wav", gestureWavAssetName("happy_dance.wav"))
+        assertEquals(null, gestureWavAssetName("../secret"))
+    }
 }

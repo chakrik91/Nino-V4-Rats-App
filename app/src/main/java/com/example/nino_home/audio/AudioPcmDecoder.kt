@@ -40,7 +40,11 @@ class StreamingPcmDecoder(
     val durationMs: Int = readDurationMs(appContext, uri)
 
     init {
-        extractor.setDataSource(appContext, uri, null)
+        if (uri.scheme == "file") {
+            extractor.setDataSource(uri.path ?: throw IllegalStateException("Missing audio file"))
+        } else {
+            extractor.setDataSource(appContext, uri, null)
+        }
         val track = (0 until extractor.trackCount).firstOrNull { index ->
             extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)
                 ?.startsWith("audio/") == true
@@ -234,7 +238,11 @@ class StreamingPcmDecoder(
         fun readDurationMs(context: Context, uri: Uri): Int {
             val retriever = MediaMetadataRetriever()
             return try {
-                retriever.setDataSource(context, uri)
+                if (uri.scheme == "file") {
+                    retriever.setDataSource(uri.path)
+                } else {
+                    retriever.setDataSource(context, uri)
+                }
                 retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                     ?.toIntOrNull()
                     ?.coerceAtLeast(0)

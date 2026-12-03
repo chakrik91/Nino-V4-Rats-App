@@ -1,14 +1,19 @@
 package com.example.nino_home
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.nino_home.audio.PlayWavFeed
+import com.example.nino_home.audio.StreamingPcmDecoder
+import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -24,6 +29,7 @@ import org.json.JSONObject
 
 data class GestureUiState(
     val actions: List<String> = emptyList(),
+    val audioByAction: Map<String, String> = emptyMap(),
     val loadingActions: Boolean = false,
     val playing: String? = null,
     val holdingWalk: Boolean = false,
@@ -40,8 +46,10 @@ class GestureViewModel(application: Application) : AndroidViewModel(application)
 
     private val session = AtomicInteger(0)
     private val ownsGesture = AtomicBoolean(false)
+    private val ownsClip = AtomicBoolean(false)
     private val actionGate = Mutex()
     private var holdJob: Job? = null
+    private var clipJob: Job? = null
     private var lastHost: String? = null
 
     fun loadActions(host: String?) {
@@ -67,12 +75,14 @@ class GestureViewModel(application: Application) : AndroidViewModel(application)
                         _uiState.value = _uiState.value.copy(
                             loadingActions = false,
                             actions = emptyList(),
+                            audioByAction = emptyMap(),
                             error = gestureRefusalMessage(catalog.error, null),
                         )
                     } else {
                         _uiState.value = _uiState.value.copy(
                             loadingActions = false,
                             actions = catalog.actions,
+                            audioByAction = catalog.audioByAction,
                             error = null,
                         )
                     }
@@ -101,13 +111,27 @@ class GestureViewModel(application: Application) : AndroidViewModel(application)
             val result = runCatching {
                 actionGate.withLock {
                     if (session.get() != id) return@withLock null
-                    if (ownsGesture.getAndSet(false)) {
-                        runCatching { postAction(robotHost, "stop") }
-                    }
+                    stopOwned(robotHost)
                     if (session.get() != id) return@withLock null
+                    val audioTag = _uiState.value.audioByAction[name]?.takeIf { it.isNotBlank() }
+                    if (audioTag != null) {
+                        if (session.get() != id) return@withLock null
+                        queueGestureClip(robotHost, audioTag)
+                        ownsClip.set(true)
+                        if (session.get() != id) {
+                            cancelGestureClip()
+                            runCatching { postPlayWavStop(robotHost) }
+                            ownsClip.set(false)
+                            return@withLock null
+                        }
+                    }
                     val reply = postAction(robotHost, name)
                     if (reply.ok && session.get() == id) {
                         ownsGesture.set(true)
+                    } else if (ownsClip.getAndSet(false)) {
+                        cancelGestureClip()
+                        runCatching { postPlayWavStop(robotHost) }
+                        if (reply.ok) runCatching { postActionsStop(robotHost) }
                     } else if (reply.ok) {
                         runCatching { postAction(robotHost, "stop") }
                     }
@@ -117,6 +141,10 @@ class GestureViewModel(application: Application) : AndroidViewModel(application)
             if (session.get() != id) return@launch
             val reply = result.getOrElse { error ->
                 ownsGesture.set(false)
+                if (ownsClip.getAndSet(false)) {
+                    cancelGestureClip()
+                    runCatching { postPlayWavStop(robotHost) }
+                }
                 _uiState.value = _uiState.value.copy(
                     busy = false,
                     playing = null,
@@ -160,8 +188,13 @@ class GestureViewModel(application: Application) : AndroidViewModel(application)
             val result = runCatching {
                 actionGate.withLock {
                     if (session.get() != id) return@withLock null
-                    ownsGesture.set(false)
-                    postAction(robotHost, "stop")
+                    if (ownsClip.get()) {
+                        stopPaired(robotHost)
+                        GestureActionReply(ok = true)
+                    } else {
+                        ownsGesture.set(false)
+                        postAction(robotHost, "stop")
+                    }
                 }
             }
             if (session.get() != id) return@launch
@@ -205,9 +238,7 @@ class GestureViewModel(application: Application) : AndroidViewModel(application)
                 runCatching {
                     actionGate.withLock {
                         if (session.get() != id) return@withLock
-                        if (ownsGesture.getAndSet(false)) {
-                            postAction(robotHost, "stop")
-                        }
+                        stopOwned(robotHost)
                     }
                 }
             }
@@ -292,6 +323,100 @@ class GestureViewModel(application: Application) : AndroidViewModel(application)
         return parseGestureActionReply(text)
     }
 
+    /** Drop a clip this screen queued, and end a paired pose sequence if one is still running. */
+    private fun stopOwned(host: String) {
+        if (ownsClip.get()) {
+            stopPaired(host)
+        } else if (ownsGesture.getAndSet(false)) {
+            runCatching { postAction(host, "stop") }
+        }
+    }
+
+    private fun stopPaired(host: String) {
+        ownsClip.set(false)
+        ownsGesture.set(false)
+        cancelGestureClip()
+        val poses = runCatching { postActionsStop(host) }
+        val clip = runCatching { postPlayWavStop(host) }
+        poses.getOrThrow()
+        clip.getOrThrow()
+    }
+
+    /**
+     * The robot rejects a body over 384 KiB. Convert the clip to 16 kHz mono,
+     * queue the first slice, and keep sending the rest while the poses run.
+     */
+    private suspend fun queueGestureClip(host: String, tag: String) {
+        cancelGestureClip()
+        val uri = stageGestureWav(tag)
+        val ready = CompletableDeferred<Unit>()
+        val bot = BotService(
+            serviceName = host,
+            serviceType = "",
+            host = host,
+            hostName = null,
+            port = ROBOT_HTTP_PORT,
+        )
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                StreamingPcmDecoder(getApplication(), uri).use { decoder ->
+                    PlayWavFeed.streamLive(
+                        bot = bot,
+                        decoder = decoder,
+                        onChunkQueued = { count ->
+                            if (count >= 1) ready.complete(Unit)
+                        },
+                    )
+                }
+                if (!ready.isCompleted) {
+                    ready.completeExceptionally(IOException("Clip was empty."))
+                }
+            } catch (error: Exception) {
+                if (!ready.isCompleted) ready.completeExceptionally(error)
+            }
+        }
+        clipJob = job
+        try {
+            ready.await()
+        } catch (error: Exception) {
+            job.cancel()
+            PlayWavFeed.cancel()
+            if (clipJob === job) clipJob = null
+            throw error
+        }
+    }
+
+    private fun cancelGestureClip() {
+        clipJob?.cancel()
+        clipJob = null
+        PlayWavFeed.cancel()
+    }
+
+    private fun stageGestureWav(tag: String): Uri {
+        val fileName = gestureWavAssetName(tag)
+            ?: throw IOException("No clip for $tag.")
+        val out = File(getApplication<Application>().cacheDir, fileName)
+        try {
+            getApplication<Application>().assets.open(fileName).use { input ->
+                out.outputStream().use { input.copyTo(it) }
+            }
+        } catch (error: IOException) {
+            throw IOException("Add $fileName to the app.", error)
+        }
+        return Uri.fromFile(out)
+    }
+
+    private fun postActionsStop(host: String) {
+        val text = httpPostEmpty("http://$host:$ROBOT_HTTP_PORT/actions/stop")
+        if (text.isBlank()) return
+        val reply = runCatching { parseGestureActionReply(text) }.getOrNull() ?: return
+        if (!reply.ok) throw IOException(gestureRefusalMessage(reply.error, reply.detail))
+    }
+
+    private fun postPlayWavStop(host: String) {
+        httpPostEmpty("http://$host:$ROBOT_HTTP_PORT/play_wav/stop")
+    }
+
     private fun httpGet(url: String): String {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
@@ -309,17 +434,39 @@ class GestureViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun httpPost(url: String, body: JSONObject): String {
+        return httpPostBytes(
+            url = url,
+            body = body.toString().toByteArray(StandardCharsets.UTF_8),
+            contentType = "application/json",
+            readTimeoutMs = 4_000,
+        )
+    }
+
+    private fun httpPostEmpty(url: String): String {
+        return httpPostBytes(
+            url = url,
+            body = ByteArray(0),
+            contentType = "application/octet-stream",
+            readTimeoutMs = 4_000,
+        )
+    }
+
+    private fun httpPostBytes(
+        url: String,
+        body: ByteArray,
+        contentType: String,
+        readTimeoutMs: Int,
+    ): String {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 4000
-            readTimeout = 4000
+            connectTimeout = 8_000
+            readTimeout = readTimeoutMs
             doOutput = true
-            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Content-Type", contentType)
+            setFixedLengthStreamingMode(body.size)
         }
         return try {
-            conn.outputStream.use {
-                it.write(body.toString().toByteArray(StandardCharsets.UTF_8))
-            }
+            conn.outputStream.use { it.write(body) }
             val code = conn.responseCode
             val text = readBody(conn, code)
             if (code !in 200..299) throw IOException("Request failed ($code)")
